@@ -1,0 +1,12 @@
+{
+  "name": "paird-multiplayer-server",
+  "version": "1.0.0",
+  "description": "Dedicated matchmaking and relay server for PAIR'D",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
