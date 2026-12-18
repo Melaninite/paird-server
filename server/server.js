@@ -4,6 +4,7 @@ const PORT = process.env.PORT || 8080;
 const wss = new WebSocketServer({ port: PORT });
 
 const rooms = new Map();
+const disconnectTimers = new Map();
 let nextClientId = 1;
 
 function makeRoomCode() {
@@ -32,13 +33,10 @@ function send(ws, payload) {
   if (ws && ws.readyState === 1) ws.send(JSON.stringify(payload));
 }
 
-function broadcastRoom(room, payload) {
+function broadcastRoom(room, payload, excludeId = -1) {
   for (const [cid, ws] of room.clients.entries()) {
-    if (ws.readyState === 1) {
+    if (cid !== excludeId && ws && ws.readyState === 1) {
       ws.send(JSON.stringify(payload));
-    } else {
-      room.clients.delete(cid);
-      room.players.delete(cid);
     }
   }
 }
@@ -60,13 +58,18 @@ function syncLobby(room) {
     type: "lobby_state",
     code: room.code,
     is_private: room.isPrivate,
-    is_ranked: room.isRanked,
+    is_ranked: room.isPrivate ? false : room.isRanked,
     max_players: room.maxPlayers,
     players: list
   });
 }
 
 function startNewRound(room) {
+  if (room.laggingClients && room.laggingClients.size > 0) {
+    room.pendingNextRound = true;
+    return;
+  }
+  room.pendingNextRound = false;
   room.deck = createShuffledDeck();
   room.wagers.clear();
   room.swaps.clear();
@@ -78,40 +81,99 @@ function startNewRound(room) {
     room.hands.set(cid, hand);
     dealtHands[cid] = hand;
   }
-  console.log(`[Room ${room.code}] Dealt new round to ${room.clients.size} players`);
   broadcastRoom(room, { type: "round_dealt", hands: dealtHands });
 }
 
-function removeClientFromRoom(clientId) {
-  for (const [code, room] of rooms.entries()) {
-    if (room.clients.has(clientId)) {
-      room.clients.delete(clientId);
-      room.players.delete(clientId);
-      room.wagers.delete(clientId);
-      room.swaps.delete(clientId);
-      if (room.clients.size === 0) {
-        rooms.delete(code);
-      } else {
-        if (room.hostId === clientId) room.hostId = room.clients.keys().next().value;
-        if (!room.started) syncLobby(room);
-        else broadcastRoom(room, { type: "player_left", client_id: clientId });
-      }
-      break;
-    }
+function checkPendingRoundResolution(room) {
+  if (room.laggingClients && room.laggingClients.size > 0) return;
+  const activeCount = room.clients.size;
+  if (activeCount < 2) return;
+
+  if (room.wagers.size >= activeCount && room.swaps.size === 0) {
+    const allWagers = {};
+    for (const [cid, amt] of room.wagers.entries()) allWagers[cid] = amt;
+    broadcastRoom(room, { type: "game_action", action: "all_wagers_locked", sender_id: 0, payload: { wagers: allWagers } });
+  } else if (room.swaps.size >= activeCount) {
+    const allHands = {};
+    const allSwaps = {};
+    for (const [cid, h] of room.hands.entries()) allHands[cid] = h;
+    for (const [cid, s] of room.swaps.entries()) allSwaps[cid] = s;
+    broadcastRoom(room, { type: "game_action", action: "all_swaps_resolved", sender_id: 0, payload: { hands: allHands, swaps: allSwaps } });
   }
 }
 
+function finalizePlayerRemoval(clientId, reason = "quit") {
+  if (disconnectTimers.has(clientId)) {
+    clearTimeout(disconnectTimers.get(clientId));
+    disconnectTimers.delete(clientId);
+  }
+
+  for (const [code, room] of rooms.entries()) {
+    if (!room.clients.has(clientId)) continue;
+
+    const leaverName = room.players.get(clientId)?.name || "Player";
+    if (room.laggingClients) room.laggingClients.delete(clientId);
+    room.clients.delete(clientId);
+    room.players.delete(clientId);
+    room.wagers.delete(clientId);
+    room.swaps.delete(clientId);
+    room.hands.delete(clientId);
+
+    if (room.clients.size === 0) {
+      rooms.delete(code);
+      break;
+    }
+
+    if (room.hostId === clientId) {
+      room.hostId = room.clients.keys().next().value;
+    }
+
+    if (!room.started) {
+      syncLobby(room);
+    } else if (room.clients.size === 1) {
+      const winnerId = room.clients.keys().next().value;
+      room.started = false;
+      room.pendingNextRound = false;
+      broadcastRoom(room, {
+        type: "match_forfeit_win",
+        winner_id: winnerId,
+        leaver_name: leaverName,
+        reason,
+        is_ranked: room.isPrivate ? false : room.isRanked,
+        initial_players: room.initialPlayers || 2
+      });
+    } else {
+      room.maxPlayers = room.clients.size;
+      broadcastRoom(room, {
+        type: "player_forfeited",
+        client_id: clientId,
+        leaver_name: leaverName,
+        remaining_count: room.clients.size,
+        reason
+      });
+      if (room.pendingNextRound) {
+        startNewRound(room);
+      } else {
+        checkPendingRoundResolution(room);
+      }
+    }
+    break;
+  }
+}
 wss.on("connection", (ws) => {
   const clientId = nextClientId++;
-  console.log(`Client #${clientId} connected`);
   send(ws, { type: "welcome", client_id: clientId });
 
   ws.on("message", (raw) => {
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch { return; }
 
+    if (msg.type === "ping") {
+      return send(ws, { type: "pong" });
+    }
+
     if (msg.type === "quick_match") {
-      removeClientFromRoom(clientId);
+      finalizePlayerRemoval(clientId, "quit");
       const maxP = Math.min(4, Math.max(2, Number(msg.max_players) || 2));
       const isRanked = Boolean(msg.is_ranked);
 
@@ -126,8 +188,8 @@ wss.on("connection", (ws) => {
       if (!joinedRoom) {
         const code = makeRoomCode();
         joinedRoom = {
-          code, isPrivate: false, isRanked, maxPlayers: maxP, hostId: clientId, started: false,
-          clients: new Map(), players: new Map(), wagers: new Map(), swaps: new Map(), hands: new Map(), deck: []
+          code, isPrivate: false, isRanked, maxPlayers: maxP, initialPlayers: maxP, hostId: clientId, started: false, pendingNextRound: false,
+          clients: new Map(), players: new Map(), wagers: new Map(), swaps: new Map(), hands: new Map(), laggingClients: new Set(), deck: []
         };
         rooms.set(code, joinedRoom);
       }
@@ -142,28 +204,34 @@ wss.on("connection", (ws) => {
 
       if (joinedRoom.clients.size >= joinedRoom.maxPlayers) {
         joinedRoom.started = true;
-        broadcastRoom(joinedRoom, { type: "match_start", max_players: joinedRoom.maxPlayers, is_ranked: joinedRoom.isRanked, seed: 1 });
+        joinedRoom.initialPlayers = joinedRoom.clients.size;
+        broadcastRoom(joinedRoom, {
+          type: "match_start",
+          max_players: joinedRoom.maxPlayers,
+          is_ranked: joinedRoom.isRanked,
+          is_private: false,
+          seed: 1
+        });
         startNewRound(joinedRoom);
       }
     }
 
     else if (msg.type === "create_private") {
-      removeClientFromRoom(clientId);
+      finalizePlayerRemoval(clientId, "quit");
       const maxP = Math.min(4, Math.max(2, Number(msg.max_players) || 2));
-      const isRanked = Boolean(msg.is_ranked);
       const code = makeRoomCode();
       const room = {
-        code, isPrivate: true, isRanked, maxPlayers: maxP, hostId: clientId, started: false,
+        code, isPrivate: true, isRanked: false, maxPlayers: maxP, initialPlayers: maxP, hostId: clientId, started: false, pendingNextRound: false,
         clients: new Map([[clientId, ws]]),
         players: new Map([[clientId, { name: String(msg.name || "Host").slice(0, 16), rank_tier: String(msg.rank_tier || "BRONZE"), ready: true }]]),
-        wagers: new Map(), swaps: new Map(), hands: new Map(), deck: []
+        wagers: new Map(), swaps: new Map(), hands: new Map(), laggingClients: new Set(), deck: []
       };
       rooms.set(code, room);
       syncLobby(room);
     }
 
     else if (msg.type === "join_private") {
-      removeClientFromRoom(clientId);
+      finalizePlayerRemoval(clientId, "quit");
       const code = String(msg.code || "").trim().toUpperCase().replace("PAIR-", "");
       const room = rooms.get(code);
       if (!room || !room.isPrivate) return send(ws, { type: "error", message: "Room code not found." });
@@ -187,8 +255,30 @@ wss.on("connection", (ws) => {
       for (const room of rooms.values()) {
         if (room.hostId === clientId && room.clients.size >= 2) {
           room.started = true;
-          broadcastRoom(room, { type: "match_start", max_players: room.maxPlayers, is_ranked: room.isRanked, seed: 1 });
+          room.initialPlayers = room.clients.size;
+          broadcastRoom(room, {
+            type: "match_start",
+            max_players: room.clients.size,
+            is_ranked: false,
+            is_private: room.isPrivate,
+            seed: 1
+          });
           startNewRound(room);
+          break;
+        }
+      }
+    }
+
+    else if (msg.type === "return_to_lobby") {
+      for (const room of rooms.values()) {
+        if (room.clients.has(clientId)) {
+          room.started = false;
+          room.pendingNextRound = false;
+          room.wagers.clear();
+          room.swaps.clear();
+          room.hands.clear();
+          if (room.laggingClients) room.laggingClients.clear();
+          syncLobby(room);
           break;
         }
       }
@@ -197,7 +287,9 @@ wss.on("connection", (ws) => {
     else if (msg.type === "next_round") {
       for (const room of rooms.values()) {
         if (room.clients.has(clientId) && room.started) {
-          if (room.wagers.size > 0 || room.swaps.size > 0) {
+          if (room.laggingClients && room.laggingClients.size > 0) {
+            room.pendingNextRound = true;
+          } else if (room.wagers.size > 0 || room.swaps.size > 0) {
             startNewRound(room);
           }
           break;
@@ -206,7 +298,7 @@ wss.on("connection", (ws) => {
     }
 
     else if (msg.type === "leave_room") {
-      removeClientFromRoom(clientId);
+      finalizePlayerRemoval(clientId, "quit");
     }
 
     else if (msg.type === "game_action") {
@@ -216,23 +308,14 @@ wss.on("connection", (ws) => {
         const pay = msg.payload || {};
 
         if (act === "taunt") {
-          for (const [oid, ows] of room.clients.entries()) {
-            if (oid !== clientId) send(ows, { type: "game_action", action: "taunt", sender_id: clientId, payload: pay });
-          }
+          broadcastRoom(room, { type: "game_action", action: "taunt", sender_id: clientId, payload: pay }, clientId);
         } else if (act === "wager") {
           room.wagers.set(clientId, Number(pay.amount) || 0);
-          console.log(`[Room ${room.code}] Wager from #${clientId}: $${pay.amount} (${room.wagers.size}/${room.clients.size})`);
           broadcastRoom(room, { type: "game_action", action: "wager_update", sender_id: clientId, payload: { count: room.wagers.size, total: room.clients.size } });
-          if (room.wagers.size >= room.clients.size) {
-            const allWagers = {};
-            for (const [cid, amt] of room.wagers.entries()) allWagers[cid] = amt;
-            console.log(`[Room ${room.code}] All wagers locked! Dealing...`);
-            broadcastRoom(room, { type: "game_action", action: "all_wagers_locked", sender_id: 0, payload: { wagers: allWagers } });
-          }
+          checkPendingRoundResolution(room);
         } else if (act === "swaps") {
           const indices = Array.isArray(pay.indices) ? pay.indices : [];
           room.swaps.set(clientId, indices);
-          console.log(`[Room ${room.code}] Swaps from #${clientId}: [${indices}] (${room.swaps.size}/${room.clients.size})`);
           const hand = room.hands.get(clientId);
           if (hand && indices.length > 0) {
             for (const idx of indices) room.deck.push(hand[idx]);
@@ -243,14 +326,7 @@ wss.on("connection", (ws) => {
             for (const idx of indices) hand[idx] = room.deck.pop();
           }
           broadcastRoom(room, { type: "game_action", action: "swap_update", sender_id: clientId, payload: { count: room.swaps.size, total: room.clients.size } });
-          if (room.swaps.size >= room.clients.size) {
-            const allHands = {};
-            const allSwaps = {};
-            for (const [cid, h] of room.hands.entries()) allHands[cid] = h;
-            for (const [cid, s] of room.swaps.entries()) allSwaps[cid] = s;
-            console.log(`[Room ${room.code}] All swaps resolved! Showdown...`);
-            broadcastRoom(room, { type: "game_action", action: "all_swaps_resolved", sender_id: 0, payload: { hands: allHands, swaps: allSwaps } });
-          }
+          checkPendingRoundResolution(room);
         }
         break;
       }
@@ -258,8 +334,20 @@ wss.on("connection", (ws) => {
   });
 
   ws.on("close", () => {
-    console.log(`Client #${clientId} disconnected`);
-    removeClientFromRoom(clientId);
+    for (const room of rooms.values()) {
+      if (room.clients.has(clientId)) {
+        if (room.started) {
+          if (!room.laggingClients) room.laggingClients = new Set();
+          room.laggingClients.add(clientId);
+          broadcastRoom(room, { type: "peer_lagging", client_id: clientId, is_lagging: true }, clientId);
+          const timer = setTimeout(() => finalizePlayerRemoval(clientId, "disconnect"), 10000);
+          disconnectTimers.set(clientId, timer);
+        } else {
+          finalizePlayerRemoval(clientId, "disconnect");
+        }
+        break;
+      }
+    }
   });
 });
 
